@@ -37,6 +37,14 @@ class Telemetry(BaseModel):
     output_cost_per_token: float | None = Field(
         default=None, ge=0, description="Custom Output cost per token (USD)"
     )
+    cache_read_input_token_cost: float | None = Field(
+        default=None, ge=0, description="Custom cached input read cost per token (USD)"
+    )
+    cache_creation_input_token_cost: float | None = Field(
+        default=None,
+        ge=0,
+        description="Custom cached input creation cost per token (USD)",
+    )
 
     metrics: Metrics = Field(..., description="Metrics collector instance")
 
@@ -203,27 +211,8 @@ class Telemetry(BaseModel):
           - input_tokens_details.cached_tokens
           - output_tokens_details.reasoning_tokens
         """
-        prompt_tokens = int(
-            getattr(usage, "prompt_tokens", None)
-            or getattr(usage, "input_tokens", 0)
-            or 0
-        )
-        completion_tokens = int(
-            getattr(usage, "completion_tokens", None)
-            or getattr(usage, "output_tokens", 0)
-            or 0
-        )
-
-        cache_read = 0
-        p_details = getattr(usage, "prompt_tokens_details", None) or getattr(
-            usage, "input_tokens_details", None
-        )
-        if p_details is not None:
-            cache_read = int(getattr(p_details, "cached_tokens", 0) or 0)
-
-        # Kimi-K2-thinking populate usage.cached_tokens field
-        if not cache_read and hasattr(usage, "cached_tokens"):
-            cache_read = int(getattr(usage, "cached_tokens", 0) or 0)
+        prompt_tokens, completion_tokens = self._get_usage_token_counts(usage)
+        cache_read, cache_write = self._get_cache_token_counts(usage)
 
         reasoning_tokens = 0
         c_details = getattr(usage, "completion_tokens_details", None) or getattr(
@@ -231,9 +220,6 @@ class Telemetry(BaseModel):
         )
         if c_details is not None:
             reasoning_tokens = int(getattr(c_details, "reasoning_tokens", 0) or 0)
-
-        # Chat-specific: litellm may set a hidden cache write field
-        cache_write = int(getattr(usage, "_cache_creation_input_tokens", 0) or 0)
 
         self.metrics.add_token_usage(
             prompt_tokens=prompt_tokens,
@@ -245,6 +231,39 @@ class Telemetry(BaseModel):
             response_id=response_id,
         )
 
+    def _get_usage_token_counts(
+        self, usage: Usage | ResponseAPIUsage
+    ) -> tuple[int, int]:
+        prompt_tokens = int(
+            getattr(usage, "prompt_tokens", None)
+            or getattr(usage, "input_tokens", 0)
+            or 0
+        )
+        completion_tokens = int(
+            getattr(usage, "completion_tokens", None)
+            or getattr(usage, "output_tokens", 0)
+            or 0
+        )
+        return prompt_tokens, completion_tokens
+
+    def _get_cache_token_counts(
+        self, usage: Usage | ResponseAPIUsage
+    ) -> tuple[int, int]:
+        cache_read = 0
+        p_details = getattr(usage, "prompt_tokens_details", None) or getattr(
+            usage, "input_tokens_details", None
+        )
+        if p_details is not None:
+            cache_read = int(getattr(p_details, "cached_tokens", 0) or 0)
+
+        # Kimi-K2-thinking populates usage.cached_tokens.
+        if not cache_read and hasattr(usage, "cached_tokens"):
+            cache_read = int(getattr(usage, "cached_tokens", 0) or 0)
+
+        # Chat-specific: litellm may set a hidden cache write field.
+        cache_write = int(getattr(usage, "_cache_creation_input_tokens", 0) or 0)
+        return cache_read, cache_write
+
     def _compute_cost(self, resp: ModelResponse | ResponsesAPIResponse) -> float | None:
         """Try provider header → litellm direct. Return None on failure."""
         extra_kwargs = {}
@@ -252,6 +271,10 @@ class Telemetry(BaseModel):
             self.input_cost_per_token is not None
             and self.output_cost_per_token is not None
         ):
+            cached_cost = self._compute_custom_cached_cost(resp)
+            if cached_cost is not None:
+                return cached_cost
+
             cost_per_token = CostPerToken(
                 input_cost_per_token=self.input_cost_per_token,
                 output_cost_per_token=self.output_cost_per_token,
@@ -284,6 +307,36 @@ class Telemetry(BaseModel):
         except Exception as e:
             warnings.warn(f"Cost calculation failed: {e}")
             return None
+
+    def _compute_custom_cached_cost(
+        self, resp: ModelResponse | ResponsesAPIResponse
+    ) -> float | None:
+        usage = getattr(resp, "usage", None)
+        if usage is None:
+            return None
+
+        prompt_tokens, completion_tokens = self._get_usage_token_counts(usage)
+        cache_read_tokens, cache_write_tokens = self._get_cache_token_counts(usage)
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return None
+
+        uncached_input_tokens = max(
+            prompt_tokens - cache_read_tokens - cache_write_tokens,
+            0,
+        )
+        input_cost = uncached_input_tokens * (self.input_cost_per_token or 0.0)
+        input_cost += cache_read_tokens * (
+            self.cache_read_input_token_cost
+            if self.cache_read_input_token_cost is not None
+            else self.input_cost_per_token or 0.0
+        )
+        input_cost += cache_write_tokens * (
+            self.cache_creation_input_token_cost
+            if self.cache_creation_input_token_cost is not None
+            else self.input_cost_per_token or 0.0
+        )
+        output_cost = completion_tokens * (self.output_cost_per_token or 0.0)
+        return input_cost + output_cost
 
     def log_llm_call(
         self,

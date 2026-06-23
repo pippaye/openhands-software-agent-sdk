@@ -6,7 +6,7 @@ import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 from pydantic import BaseModel, Field, ValidationError
 
 from openhands.sdk.llm.utils.metrics import Metrics
@@ -244,20 +244,40 @@ class TestTelemetryCostCalculation:
             usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
         )
 
-        with patch(
-            "openhands.sdk.llm.utils.telemetry.litellm_completion_cost"
-        ) as mock_cost:
-            mock_cost.return_value = 0.25
-            telemetry._compute_cost(mock_response)
+        cost = telemetry._compute_cost(mock_response)
 
-            # Should call litellm with custom cost per token
-            mock_cost.assert_called_once()
-            call_kwargs = mock_cost.call_args[1]
-            assert "custom_cost_per_token" in call_kwargs
-            # CostPerToken is a TypedDict, so check it has the expected keys
-            cost_per_token = call_kwargs["custom_cost_per_token"]
-            assert "input_cost_per_token" in cost_per_token
-            assert "output_cost_per_token" in cost_per_token
+        assert cost == pytest.approx(0.2)
+
+    def test_compute_cost_with_custom_cache_read_rate(self, mock_metrics):
+        """Test custom cached input token pricing."""
+        telemetry = Telemetry(
+            model_name="openai/gemini-3.5-flash",
+            input_cost_per_token=0.0000015,
+            cache_read_input_token_cost=0.00000015,
+            output_cost_per_token=0.000009,
+            metrics=mock_metrics,
+        )
+
+        usage = Usage(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=600),
+        )
+        mock_response = ModelResponse(
+            id="test-id",
+            choices=[],
+            created=1234567890,
+            model="gemini-3.5-flash",
+            object="chat.completion",
+            usage=usage,
+        )
+
+        cost = telemetry._compute_cost(mock_response)
+
+        assert cost == pytest.approx(
+            400 * 0.0000015 + 600 * 0.00000015 + 100 * 0.000009
+        )
 
     def test_compute_cost_from_headers(self, basic_telemetry):
         """Test cost extraction from response headers."""
@@ -647,9 +667,10 @@ class TestTelemetryIntegration:
             ) as mock_cost:
                 mock_cost.return_value = 0.25
                 metrics = telemetry.on_response(response)  # type: ignore
+                mock_cost.assert_not_called()
 
             # Verify all aspects
-            assert metrics.accumulated_cost == 0.25
+            assert metrics.accumulated_cost == pytest.approx(0.2)
             assert len(telemetry.metrics.token_usages) == 1
             assert len(telemetry.metrics.costs) == 1
             assert len(telemetry.metrics.response_latencies) == 1

@@ -332,6 +332,16 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ge=0,
         description="The cost per output token. This will available in logs for user.",
     )
+    cache_read_input_token_cost: float | None = Field(
+        default=None,
+        ge=0,
+        description="The cost per cached input token read.",
+    )
+    cache_creation_input_token_cost: float | None = Field(
+        default=None,
+        ge=0,
+        description="The cost per cached input token written.",
+    )
     ollama_base_url: str | None = Field(
         default=None,
     )
@@ -552,6 +562,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 log_dir=self.log_completions_folder if self.log_completions else None,
                 input_cost_per_token=self.input_cost_per_token,
                 output_cost_per_token=self.output_cost_per_token,
+                cache_read_input_token_cost=self.cache_read_input_token_cost,
+                cache_creation_input_token_cost=self.cache_creation_input_token_cost,
                 metrics=self._metrics,
             )
 
@@ -665,6 +677,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 log_dir=self.log_completions_folder if self.log_completions else None,
                 input_cost_per_token=self.input_cost_per_token,
                 output_cost_per_token=self.output_cost_per_token,
+                cache_read_input_token_cost=self.cache_read_input_token_cost,
+                cache_creation_input_token_cost=self.cache_creation_input_token_cost,
                 metrics=self.metrics,
             )
         return self._telemetry
